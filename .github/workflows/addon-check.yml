@@ -136,7 +136,10 @@ jobs:
           mv rexstan-src/*/ "redaxo/src/addons/rexstan"
           echo "rexstan $tag: $(grep -m1 '^version' redaxo/src/addons/rexstan/package.yml)"
           php redaxo/bin/console package:install rexstan
-          cat > installer-versionen.php <<'PHP'
+          # Abhängigkeiten transitiv auflösen: System-Add-ons überspringen, sonst neueste stabile Version aus dem Installer,
+          # die die Constraint erfüllt; fehlt das Paket dort (eigene Add-ons, Forks wie mform ≥ 12), Release oder Default-Branch von alexplusde/<key>.
+          # Installiert wird in mehreren Durchläufen, bis die Reihenfolge der Abhängigkeiten passt (ycom braucht yform und yrewrite zuerst).
+          cat > abhaengigkeit.php <<'PHP'
           <?php
           unset($REX);
           $REX['REDAXO'] = true;
@@ -148,40 +151,82 @@ jobs:
           foreach (rex::getPackageOrder() as $packageId) {
               rex_package::require($packageId)->enlist();
           }
-          $config = rex_file::getConfig('src/addons/' . getenv('ADDON_KEY') . '/package.yml');
-          $requires = $config['requires']['packages'] ?? [];
-          $available = rex_install_packages::getAddPackages();
-          foreach ($requires as $key => $constraint) {
-              $best = null;
-              if (!str_contains($key, '/') && isset($available[$key]['files'])) {
-                  foreach ($available[$key]['files'] as $file) {
-                      $version = (string) $file['version'];
-                      if (rex_version::isUnstable($version)) {
-                          continue;
-                      }
-                      try {
-                          if ('' !== trim((string) $constraint) && !rex_version::matchesConstraints($version, (string) $constraint)) {
-                              continue;
-                          }
-                      } catch (rex_exception) {
-                          // unbekannte Constraint-Schreibweise: jede stabile Version zulassen
-                      }
-                      if (null === $best || rex_version::compare($version, $best, '>')) {
-                          $best = $version;
-                      }
-                  }
+          $modus = $argv[1];
+          if ('requires' === $modus) {
+              // Ausgabe: "<key> <constraint>" je Pflichtpaket
+              $config = rex_file::getConfig(__DIR__ . '/' . $argv[2]);
+              foreach ($config['requires']['packages'] ?? [] as $key => $constraint) {
+                  echo $key, ' ', trim((string) $constraint), "\n";
               }
-              echo $key, ' ', $best ?? '-', "\n";
+              exit;
           }
+          // Modus quelle: "system" | "vorhanden" | "installer <version>" | "github"
+          $key = $argv[2];
+          $constraint = $argv[3] ?? '';
+          if (str_contains($key, '/') || in_array($key, (array) rex::getProperty('system_addons'), true)) {
+              echo "system\n";
+              exit;
+          }
+          if (is_dir('src/addons/' . $key)) {
+              echo "vorhanden\n";
+              exit;
+          }
+          $available = rex_install_packages::getAddPackages();
+          $best = null;
+          foreach ($available[$key]['files'] ?? [] as $file) {
+              $version = (string) $file['version'];
+              if (rex_version::isUnstable($version)) {
+                  continue;
+              }
+              try {
+                  if ('' !== trim($constraint) && !rex_version::matchesConstraints($version, $constraint)) {
+                      continue;
+                  }
+              } catch (rex_exception) {
+                  // unbekannte Constraint-Schreibweise: jede stabile Version zulassen
+              }
+              if (null === $best || rex_version::compare($version, $best, '>')) {
+                  $best = $version;
+              }
+          }
+          echo null === $best ? "github\n" : "installer $best\n";
           PHP
-          php installer-versionen.php | tee installer-versionen.txt
-          while read -r p v; do
+          php abhaengigkeit.php requires "redaxo/src/addons/$ADDON_KEY/package.yml" > queue.txt
+          erledigt=" $ADDON_KEY "; geladen=""
+          while [ -s queue.txt ]; do
+            IFS=' ' read -r p c < queue.txt; sed -i '1d' queue.txt
             [ -n "$p" ] || continue
-            if [ "$v" != "-" ]; then
-              php redaxo/bin/console install:download "$p" "$v" || echo "::warning::$p $v konnte nicht geladen werden"
+            case "$erledigt" in *" $p "*) continue;; esac
+            erledigt="$erledigt$p "
+            quelle=$(php abhaengigkeit.php quelle "$p" "$c")
+            case "$quelle" in
+              system|vorhanden) echo "$p: $quelle";;
+              installer*)
+                v=${quelle#installer }
+                echo "$p: Installer $v (${c:-ohne Constraint})"
+                php redaxo/bin/console install:download "$p" "$v" >/dev/null || echo "::warning::$p $v konnte nicht aus dem Installer geladen werden";;
+              github)
+                url=$(gh api "repos/alexplusde/$p/releases/latest" --jq .zipball_url 2>/dev/null || true)
+                [ -n "$url" ] || url="https://api.github.com/repos/alexplusde/$p/zipball"
+                echo "$p: GitHub $url (${c:-ohne Constraint})"
+                if gh api "$url" > dep.zip 2>/dev/null; then
+                  rm -rf dep-src && mkdir dep-src && unzip -q dep.zip -d dep-src && mv dep-src/*/ "redaxo/src/addons/$p"
+                else
+                  echo "::warning::$p ist weder im Installer noch unter alexplusde/$p verfügbar"
+                fi;;
+            esac
+            if [ -f "redaxo/src/addons/$p/package.yml" ] && [ "$quelle" != vorhanden ] && [ "$quelle" != system ]; then
+              geladen="$geladen $p"
+              php abhaengigkeit.php requires "redaxo/src/addons/$p/package.yml" >> queue.txt
             fi
-            php redaxo/bin/console package:install "$p" 2>/dev/null || echo "::notice::$p nicht installiert (Core-Add-on schon aktiv, Plugin oder nicht im Installer)"
-          done < installer-versionen.txt
+          done
+          for durchlauf in 1 2 3 4 5 6; do
+            rest=""
+            for p in $geladen; do php redaxo/bin/console package:install "$p" >/dev/null 2>&1 || rest="$rest $p"; done
+            geladen=$rest
+            [ -n "$rest" ] || break
+          done
+          for p in $geladen; do echo "::warning::$p konnte nicht installiert werden"; php redaxo/bin/console package:install "$p" || true; done
           php redaxo/bin/console package:install "$ADDON_KEY"
 
       # Entspricht .tools/rexstan.php der FriendsOfREDAXO-Vorlage, nur zentral; .tools/rexstan.neon des Add-ons wird eingebunden, wenn vorhanden
