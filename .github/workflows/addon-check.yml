@@ -166,6 +166,14 @@ jobs:
               }
               exit;
           }
+          if ('conflicts' === $modus) {
+              // Ausgabe: ein Key je Zeile – Pakete, die das Add-on laut package.yml ausschließt (be_plus: be_style)
+              $config = rex_file::getConfig(__DIR__ . '/' . $argv[2]);
+              foreach ($config['conflicts']['packages'] ?? [] as $key => $constraint) {
+                  echo $key, "\n";
+              }
+              exit;
+          }
           // Modus quelle: "system" | "vorhanden" | "installer <version>" | "github"
           $key = $argv[2];
           $constraint = $argv[3] ?? '';
@@ -234,6 +242,13 @@ jobs:
             [ -n "$rest" ] || break
           done
           for p in $geladen; do echo "::warning::$p konnte nicht installiert werden"; php redaxo/bin/console package:install "$p" || true; done
+          # Konflikte (package.yml › conflicts): installierte Pakete vorher deinstallieren – System-Add-ons wie be_style lassen sich
+          # deinstallieren, nur nicht löschen (be_plus ersetzt be_style)
+          for k in $(php abhaengigkeit.php conflicts "redaxo/src/addons/$ADDON_KEY/package.yml"); do
+            [ -d "redaxo/src/addons/$k" ] || continue
+            echo "$k: Konflikt, wird deinstalliert"
+            php redaxo/bin/console package:uninstall "$k" || echo "::warning::$k konnte nicht deinstalliert werden"
+          done
           php redaxo/bin/console package:install "$ADDON_KEY"
 
       # Entspricht .tools/rexstan.php der FriendsOfREDAXO-Vorlage, nur zentral; .tools/rexstan.neon des Add-ons wird eingebunden, wenn vorhanden
