@@ -221,7 +221,8 @@ jobs:
                   echo "::warning::$p ist weder im Installer noch unter alexplusde/$p lesbar – privates Repo, Secret ADDON_READ_TOKEN fehlt oder hat kein Leserecht"
                 fi;;
             esac
-            if [ -f "redaxo/src/addons/$p/package.yml" ] && [ "$quelle" != vorhanden ] && [ "$quelle" != system ]; then
+            # „vorhanden“ = Core-Add-on im REDAXO-Download (phpmailer, cronjob …), ist noch nicht installiert
+            if [ -f "redaxo/src/addons/$p/package.yml" ] && [ "$quelle" != system ]; then
               geladen="$geladen $p"
               php abhaengigkeit.php requires "redaxo/src/addons/$p/package.yml" >> queue.txt
             fi
