@@ -4,8 +4,10 @@
 # Job php-cs-fixer: prüft den Code-Style nach dem REDAXO-Standard (redaxo/php-cs-fixer-config), nur Dry-Run –
 #   keine Bot-Commits. Befunde erscheinen als Annotationen im PR; Korrektur lokal mit `composer cs-fix`
 #   (oder `php-cs-fixer fix --config=.php-cs-fixer.dist.php`). Braucht im Add-on nur .php-cs-fixer.dist.php.
-# Job rexstan: lädt das aktuelle REDAXO 5, installiert das Add-on samt der in package.yml verlangten Add-ons und
-#   lässt rexstan (phpstan für REDAXO) laufen. Standard: nur melden (grüne Prüfung mit Warn-Annotation, Ergebnis in der Job-Zusammenfassung).
+# Job rexstan: lädt das aktuelle REDAXO 5, installiert das Add-on samt der in package.yml verlangten Add-ons (transitiv;
+#   Quelle: REDAXO-Installer, sonst Default-Branch des Repos alexplusde/<key> – die Repos sind privat, dafür braucht der
+#   Aufrufer `secrets: inherit` und die Organisation das Secret ADDON_READ_TOKEN, Fine-grained PAT mit Contents: Read für
+#   alle Repos) und lässt rexstan (phpstan für REDAXO) laufen. Standard: nur melden (grüne Prüfung mit Warn-Annotation, Ergebnis in der Job-Zusammenfassung).
 #   Mit rexstan-blockierend: true wird der PR bei Befunden rot. Zusatzregeln je Add-on optional in .tools/rexstan.neon.
 name: Add-on prüfen
 
@@ -36,6 +38,10 @@ on:
         description: "rexstan-Release von GitHub (Tag wie '3.0.37' oder 'latest'); der REDAXO-Installer führt nur 2.0.36 und 3.0-beta2, 2.x bringt psr/log v1 mit und scheitert an REDAXO ≥ 5.15"
         type: string
         default: latest
+    secrets:
+      ADDON_READ_TOKEN:
+        description: "Token mit Leserecht auf die privaten Add-on-Repos von alexplusde (Org-Secret, Aufrufer gibt es mit secrets: inherit weiter); ohne Secret nur der Installer"
+        required: false
 
 permissions:
   contents: read
@@ -81,7 +87,7 @@ jobs:
       REXSTAN_LEVEL: ${{ inputs.rexstan-level }}
       REXSTAN_BLOCKIEREND: ${{ inputs.rexstan-blockierend }}
       REXSTAN_VERSION: ${{ inputs.rexstan-version }}
-      GH_TOKEN: ${{ github.token }}
+      GH_TOKEN: ${{ secrets.ADDON_READ_TOKEN || github.token }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -206,13 +212,13 @@ jobs:
                 echo "$p: Installer $v (${c:-ohne Constraint})"
                 php redaxo/bin/console install:download "$p" "$v" >/dev/null || echo "::warning::$p $v konnte nicht aus dem Installer geladen werden";;
               github)
-                url=$(gh api "repos/alexplusde/$p/releases/latest" --jq .zipball_url 2>/dev/null || true)
-                [ -n "$url" ] || url="https://api.github.com/repos/alexplusde/$p/zipball"
-                echo "$p: GitHub $url (${c:-ohne Constraint})"
-                if gh api "$url" > dep.zip 2>/dev/null; then
+                # Default-Branch statt „letztes Release“: releases/latest liefert bei Add-ons mit nur Vorabversionen
+                # ein uraltes stabiles Release (speed_up 1.5.0) oder 404; main ist der Release-Stand der eigenen Add-ons
+                echo "$p: GitHub alexplusde/$p, Default-Branch (${c:-ohne Constraint})"
+                if gh api "repos/alexplusde/$p/zipball" > dep.zip 2>/dev/null; then
                   rm -rf dep-src && mkdir dep-src && unzip -q dep.zip -d dep-src && mv dep-src/*/ "redaxo/src/addons/$p"
                 else
-                  echo "::warning::$p ist weder im Installer noch unter alexplusde/$p verfügbar"
+                  echo "::warning::$p ist weder im Installer noch unter alexplusde/$p lesbar – privates Repo, Secret ADDON_READ_TOKEN fehlt oder hat kein Leserecht"
                 fi;;
             esac
             if [ -f "redaxo/src/addons/$p/package.yml" ] && [ "$quelle" != vorhanden ] && [ "$quelle" != system ]; then
