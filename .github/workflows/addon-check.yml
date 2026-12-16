@@ -7,7 +7,8 @@
 # Job rexstan: lädt das aktuelle REDAXO 5, installiert das Add-on samt der in package.yml verlangten Add-ons (transitiv;
 #   Quelle: REDAXO-Installer, sonst Default-Branch des Repos alexplusde/<key> – die Repos sind privat, dafür braucht der
 #   Aufrufer `secrets: inherit` und die Organisation das Secret ADDON_READ_TOKEN, Fine-grained PAT mit Contents: Read für
-#   alle Repos) und lässt rexstan (phpstan für REDAXO) laufen. Standard: nur melden (grüne Prüfung mit Warn-Annotation, Ergebnis in der Job-Zusammenfassung).
+#   alle Repos). Add-ons, die der Code nur optional anspricht (rex_addon::get('x'), ::exists('x')), installiert er zusätzlich,
+#   damit ihre Klassen bekannt sind. Dann lässt er rexstan (phpstan für REDAXO) laufen. Standard: nur melden (grüne Prüfung mit Warn-Annotation, Ergebnis in der Job-Zusammenfassung).
 #   Mit rexstan-blockierend: true wird der PR bei Befunden rot. Zusatzregeln je Add-on optional in .tools/rexstan.neon.
 name: Add-on prüfen
 
@@ -174,6 +175,25 @@ jobs:
               }
               exit;
           }
+          if ('optional' === $modus) {
+              // Ausgabe: ein Key je Zeile – Add-ons, die der Code per rex_addon::get('x'), ::exists('x'), ::require('x') oder
+              // rex_plugin::get('x', …) anspricht, meist als optionale Abhängigkeit hinter isAvailable(); vendor/ und node_modules/ ausgenommen
+              $keys = [];
+              $dateien = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(__DIR__ . '/' . $argv[2], FilesystemIterator::SKIP_DOTS));
+              foreach ($dateien as $datei) {
+                  if ('php' !== $datei->getExtension() || preg_match('#/(vendor|node_modules)/#', $datei->getPathname())) {
+                      continue;
+                  }
+                  preg_match_all('/\brex_(?:addon|plugin|package)::(?:get|exists|require)\(\s*[\'"]([a-z0-9_]+)(?:\/[a-z0-9_]+)?[\'"]/i', (string) file_get_contents($datei->getPathname()), $treffer);
+                  foreach ($treffer[1] as $key) {
+                      $keys[strtolower($key)] = true;
+                  }
+              }
+              foreach (array_keys($keys) as $key) {
+                  echo $key, "\n";
+              }
+              exit;
+          }
           // Modus quelle: "system" | "vorhanden" | "installer <version>" | "github"
           $key = $argv[2];
           $constraint = $argv[3] ?? '';
@@ -205,51 +225,77 @@ jobs:
           }
           echo null === $best ? "github\n" : "installer $best\n";
           PHP
+          # laden: liest "<key> <constraint>" aus queue.txt, holt jedes Paket samt seiner requires und sammelt es in $geladen;
+          # installieren: installiert $geladen. $stufe: warning für verlangte, notice für optional genutzte Add-ons
+          erledigt=" $ADDON_KEY "
+          laden() {
+            geladen=""
+            while [ -s queue.txt ]; do
+              IFS=' ' read -r p c < queue.txt; sed -i '1d' queue.txt
+              [ -n "$p" ] || continue
+              case "$erledigt" in *" $p "*) continue;; esac
+              erledigt="$erledigt$p "
+              quelle=$(php abhaengigkeit.php quelle "$p" "$c")
+              case "$quelle" in
+                system|vorhanden) echo "$p: $quelle";;
+                installer*)
+                  v=${quelle#installer }
+                  echo "$p: Installer $v (${c:-ohne Constraint})"
+                  php redaxo/bin/console install:download "$p" "$v" >/dev/null || echo "::$stufe::$p $v konnte nicht aus dem Installer geladen werden";;
+                github)
+                  # Default-Branch statt „letztes Release“: releases/latest liefert bei Add-ons mit nur Vorabversionen
+                  # ein uraltes stabiles Release (speed_up 1.5.0) oder 404; main ist der Release-Stand der eigenen Add-ons
+                  echo "$p: GitHub alexplusde/$p, Default-Branch (${c:-ohne Constraint})"
+                  if gh api "repos/alexplusde/$p/zipball" > dep.zip 2>/dev/null; then
+                    rm -rf dep-src && mkdir dep-src && unzip -q dep.zip -d dep-src && mv dep-src/*/ "redaxo/src/addons/$p"
+                  else
+                    echo "::$stufe::$p ist weder im Installer noch unter alexplusde/$p lesbar – privates Repo, Secret ADDON_READ_TOKEN fehlt oder hat kein Leserecht"
+                  fi;;
+              esac
+              # „vorhanden“ = Core-Add-on im REDAXO-Download (phpmailer, cronjob …), ist noch nicht installiert
+              if [ -f "redaxo/src/addons/$p/package.yml" ] && [ "$quelle" != system ]; then
+                geladen="$geladen $p"
+                php abhaengigkeit.php requires "redaxo/src/addons/$p/package.yml" >> queue.txt
+              fi
+            done
+          }
+          installieren() {
+            for durchlauf in 1 2 3 4 5 6; do
+              rest=""
+              for p in $geladen; do php redaxo/bin/console package:install "$p" >/dev/null 2>&1 || rest="$rest $p"; done
+              geladen=$rest
+              [ -n "$rest" ] || break
+            done
+            for p in $geladen; do echo "::$stufe::$p konnte nicht installiert werden"; php redaxo/bin/console package:install "$p" || true; done
+          }
+          stufe=warning
           php abhaengigkeit.php requires "redaxo/src/addons/$ADDON_KEY/package.yml" > queue.txt
-          erledigt=" $ADDON_KEY "; geladen=""
-          while [ -s queue.txt ]; do
-            IFS=' ' read -r p c < queue.txt; sed -i '1d' queue.txt
-            [ -n "$p" ] || continue
-            case "$erledigt" in *" $p "*) continue;; esac
-            erledigt="$erledigt$p "
-            quelle=$(php abhaengigkeit.php quelle "$p" "$c")
-            case "$quelle" in
-              system|vorhanden) echo "$p: $quelle";;
-              installer*)
-                v=${quelle#installer }
-                echo "$p: Installer $v (${c:-ohne Constraint})"
-                php redaxo/bin/console install:download "$p" "$v" >/dev/null || echo "::warning::$p $v konnte nicht aus dem Installer geladen werden";;
-              github)
-                # Default-Branch statt „letztes Release“: releases/latest liefert bei Add-ons mit nur Vorabversionen
-                # ein uraltes stabiles Release (speed_up 1.5.0) oder 404; main ist der Release-Stand der eigenen Add-ons
-                echo "$p: GitHub alexplusde/$p, Default-Branch (${c:-ohne Constraint})"
-                if gh api "repos/alexplusde/$p/zipball" > dep.zip 2>/dev/null; then
-                  rm -rf dep-src && mkdir dep-src && unzip -q dep.zip -d dep-src && mv dep-src/*/ "redaxo/src/addons/$p"
-                else
-                  echo "::warning::$p ist weder im Installer noch unter alexplusde/$p lesbar – privates Repo, Secret ADDON_READ_TOKEN fehlt oder hat kein Leserecht"
-                fi;;
-            esac
-            # „vorhanden“ = Core-Add-on im REDAXO-Download (phpmailer, cronjob …), ist noch nicht installiert
-            if [ -f "redaxo/src/addons/$p/package.yml" ] && [ "$quelle" != system ]; then
-              geladen="$geladen $p"
-              php abhaengigkeit.php requires "redaxo/src/addons/$p/package.yml" >> queue.txt
-            fi
-          done
-          for durchlauf in 1 2 3 4 5 6; do
-            rest=""
-            for p in $geladen; do php redaxo/bin/console package:install "$p" >/dev/null 2>&1 || rest="$rest $p"; done
-            geladen=$rest
-            [ -n "$rest" ] || break
-          done
-          for p in $geladen; do echo "::warning::$p konnte nicht installiert werden"; php redaxo/bin/console package:install "$p" || true; done
+          laden
+          installieren
           # Konflikte (package.yml › conflicts): installierte Pakete vorher deinstallieren – System-Add-ons wie be_style lassen sich
           # deinstallieren, nur nicht löschen (be_plus ersetzt be_style)
+          konflikte=" "
           for k in $(php abhaengigkeit.php conflicts "redaxo/src/addons/$ADDON_KEY/package.yml"); do
+            konflikte="$konflikte$k "
             [ -d "redaxo/src/addons/$k" ] || continue
             echo "$k: Konflikt, wird deinstalliert"
             php redaxo/bin/console package:uninstall "$k" || echo "::warning::$k konnte nicht deinstalliert werden"
           done
           php redaxo/bin/console package:install "$ADDON_KEY"
+          # Optional genutzte Add-ons (rex_addon::get('cronjob')->isAvailable() u. ä. im Code): nur für die Analyse installieren, damit
+          # rexstan ihre Klassen kennt. Erst nach dem Add-on, damit dessen install.php wie bei einer Neuinstallation ohne sie läuft;
+          # Konflikte aus package.yml bleiben außen vor, Fehlschläge sind nur ein Hinweis
+          stufe=notice
+          : > queue.txt
+          for p in $(php abhaengigkeit.php optional "redaxo/src/addons/$ADDON_KEY"); do
+            case "$erledigt$konflikte" in *" $p "*) continue;; esac
+            echo "$p" >> queue.txt
+          done
+          if [ -s queue.txt ]; then
+            echo "Optional genutzt, nur für die Analyse: $(tr '\n' ' ' < queue.txt)"
+            laden
+            installieren
+          fi
 
       # Entspricht .tools/rexstan.php der FriendsOfREDAXO-Vorlage, nur zentral; .tools/rexstan.neon des Add-ons wird eingebunden, wenn vorhanden
       - name: rexstan konfigurieren
