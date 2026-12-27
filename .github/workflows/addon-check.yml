@@ -9,7 +9,8 @@
 #   Aufrufer `secrets: inherit` und die Organisation das Secret ADDON_READ_TOKEN, Fine-grained PAT mit Contents: Read für
 #   alle Repos). Add-ons, die der Code nur optional anspricht (rex_addon::get('x'), ::exists('x')), installiert er zusätzlich,
 #   damit ihre Klassen bekannt sind. Dann lässt er rexstan (phpstan für REDAXO) laufen. Standard: nur melden (grüne Prüfung mit Warn-Annotation, Ergebnis in der Job-Zusammenfassung).
-#   Mit rexstan-blockierend: true wird der PR bei Befunden rot. Zusatzregeln je Add-on optional in .tools/rexstan.neon.
+#   Mit rexstan-blockierend: true wird der PR bei Befunden rot. Zusatzregeln je Add-on optional in .tools/rexstan.neon;
+#   .tools/composer-dev (Datei vorhanden) installiert auch die Dev-Pakete des Add-ons.
 name: Add-on prüfen
 
 on:
@@ -101,10 +102,14 @@ jobs:
           extensions: gd, intl, pdo_mysql, iconv
           coverage: none
 
-      # Laufzeit-Abhängigkeiten des Add-ons (require), damit rexstan die Klassen kennt; Dev-Pakete nicht nötig
+      # Laufzeit-Abhängigkeiten des Add-ons (require), damit rexstan die Klassen kennt. Dev-Pakete nur, wenn das Add-on
+      # die Datei .tools/composer-dev führt (z. B. deploy: rexstan.neon lädt Deployer-Funktionen aus require-dev)
       - name: Composer-Abhängigkeiten des Add-ons
         if: hashFiles('addon/composer.json') != ''
-        run: composer install --working-dir=addon --no-dev --prefer-dist --no-progress --no-interaction || echo "::warning::composer install im Add-on fehlgeschlagen – rexstan läuft ohne vendor/"
+        run: |
+          DEV=--no-dev
+          if [ -f addon/.tools/composer-dev ]; then DEV=""; echo "Dev-Pakete laut .tools/composer-dev"; fi
+          composer install --working-dir=addon $DEV --prefer-dist --no-progress --no-interaction || echo "::warning::composer install im Add-on fehlgeschlagen – rexstan läuft ohne vendor/"
 
       - name: Aktuelles REDAXO 5 laden
         run: |
